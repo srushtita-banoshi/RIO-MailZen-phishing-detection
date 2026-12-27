@@ -1,4 +1,4 @@
-# Python Virtual Environment
+﻿# Python Virtual Environment
 .venv/
 venv/
 ENV/
@@ -15,6 +15,14 @@ __pycache__/
 .coverage
 htmlcov/
 
+# Local Runtime DB & Regenerable Training Splits
+*.db
+*.sqlite
+data/processed/train.parquet
+data/processed/validation.parquet
+models/_checkpoints_distilbert/
+models/_base_distilbert/
+
 # Streamlit Local User Settings
 .streamlit/credentials.toml
 
@@ -23,16 +31,5 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+*.safetensors
 
-# Environment variables and secrets
-.env
-.env.*
-!.env.example
-
-# Python generated files
-*.pyc
-__pycache__/
-
-# Temporary files
-*.log
-*.tmp

@@ -1,4 +1,10 @@
-"""Multi-turn conversation thread processing and intent-shift detection for RIO."""
+"""Multi-turn conversation thread loading and deterministic context-change inspection.
+
+Note: This module does NOT run a separate AI/ML intent or intent-shift classifier.
+All classification is performed solely by the single unified DistilBERT model in
+`ml/engine.py`. Functions here load thread corpora and compute transparent,
+rule-based structural comparisons for human-readable explanation only.
+"""
 
 from __future__ import annotations
 
@@ -11,9 +17,30 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from ml.intent import SENSITIVE_INTENTS, classify_intent, extract_requested_action
+from ml.preprocessing import extract_domain
 
 ROOT = Path(__file__).resolve().parent.parent
+
+_URGENCY_RE = re.compile(
+    r"\b(urgent|urgently|immediately|asap|within 24 hours|within 48 hours|action required|before 3\s*pm|deadline|expire)\b",
+    re.IGNORECASE,
+)
+_FINANCIAL_RE = re.compile(
+    r"\b(wire\s+transfer|transfer\s+funds|bank\s+account|routing\s+number|beneficiary|invoice\s+payment|disbursement|gift\s+card)\b",
+    re.IGNORECASE,
+)
+_CREDENTIAL_RE = re.compile(
+    r"\b(password|credentials|verify\s+your\s+account|sign\s+in|login|otp|passcode|authenticate|suspended)\b",
+    re.IGNORECASE,
+)
+_SECRECY_RE = re.compile(
+    r"\b(strictly\s+between\s+us|keep\s+this\s+between\s+us|discreetly|do\s+not\s+call|confidential\s+disbursement)\b",
+    re.IGNORECASE,
+)
+_BENIGN_COLLAB_RE = re.compile(
+    r"\b(meeting|agenda|schedule|sync|notes|feedback|roadmap|review|lunch|slides|calendar)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -45,7 +72,6 @@ def clean_body_text(raw_text: str) -> str:
         return ""
     text = raw_text.replace("=20", " ").replace("=09", " ").replace("=\n", "")
     text = re.sub(r"=([0-9A-Fa-f]{2})", " ", text)
-    # Strip forwarded and original message reply sections
     text = re.sub(
         r"-+\s*(?:Original Message|Forwarded by|Forwarded Message)\s*-+[\s\S]*?(?:Subject:|Date:|To:|From:)[^\n]*\n",
         " ",
@@ -57,7 +83,7 @@ def clean_body_text(raw_text: str) -> str:
 
 
 def calculate_text_similarity(text1: str, text2: str) -> float:
-    """Calculate TF-IDF cosine similarity between two texts."""
+    """Calculate lexical TF-IDF cosine similarity between two consecutive turns."""
     if not text1.strip() or not text2.strip():
         return 0.0
     vec = TfidfVectorizer(ngram_range=(1, 2), lowercase=True)
@@ -75,7 +101,7 @@ def load_sample_threads(
     min_turns: int = 2,
     max_rows: int = 10000,
 ) -> dict[str, ConversationThread]:
-    """Safely load real multi-turn conversation threads from email_thread_details.csv."""
+    """Load real multi-turn conversation threads from email_thread_details.csv."""
     path = Path(csv_path) if csv_path else (ROOT / "data/raw/email_thread_details.csv")
     if not path.exists():
         return {}
@@ -91,7 +117,6 @@ def load_sample_threads(
     chunks = chunks.sort_values(by=["thread_id", "timestamp"]).reset_index(drop=True)
 
     threads: dict[str, ConversationThread] = {}
-
     for thread_id, group in chunks.groupby("thread_id", sort=False):
         if len(group) < min_turns:
             continue
@@ -120,63 +145,61 @@ def load_sample_threads(
     return threads
 
 
-def detect_intent_shift(
+def inspect_context_heuristics(
     previous_text: str,
     current_text: str,
-    urgency_score: float = 1.0,
+    previous_sender: str = "",
+    current_sender: str = "",
 ) -> dict[str, Any]:
-    """Detect if an incoming reply represents a suspicious conversation hijack or legitimate change."""
-    prev_intent, prev_conf, prev_action, prev_sensitive = classify_intent(previous_text)
-    curr_intent, curr_conf, curr_action, curr_sensitive = classify_intent(current_text)
+    """Perform deterministic, rule-based comparison between previous and current turns.
 
-    similarity = calculate_text_similarity(previous_text, current_text)
-    intent_changed = prev_intent != curr_intent
+    Returns structural observations solely for human-readable explanation; never used as
+    an independent AI prediction.
+    """
+    prev = previous_text or ""
+    curr = current_text or ""
+    similarity = calculate_text_similarity(prev, curr)
 
-    # High urgency cues in current message
-    has_urgency = urgency_score >= 4.0 or bool(
-        re.search(r"\b(urgent|urgently|immediately|within 24 hours|action required)\b", current_text, re.IGNORECASE)
+    prev_has_collab = bool(_BENIGN_COLLAB_RE.search(prev))
+    prev_has_sensitive = bool(_FINANCIAL_RE.search(prev) or _CREDENTIAL_RE.search(prev))
+    curr_has_financial = bool(_FINANCIAL_RE.search(curr))
+    curr_has_credential = bool(_CREDENTIAL_RE.search(curr))
+    curr_has_urgency = bool(_URGENCY_RE.search(curr))
+    curr_has_secrecy = bool(_SECRECY_RE.search(curr))
+
+    prev_domain = extract_domain(previous_sender)
+    curr_domain = extract_domain(current_sender)
+    domain_changed = (
+        prev_domain != "unknown"
+        and curr_domain != "unknown"
+        and prev_domain != curr_domain
     )
 
-    # Core Security Logic:
-    # If the previous conversation was benign, but current reply suddenly demands sensitive action + urgency:
-    is_suspicious = (not prev_sensitive) and curr_sensitive and has_urgency
-
-    if is_suspicious:
-        status = "SUSPICIOUS INTENT SHIFT"
-        risk_level = "HIGH"
-        simple_explanation = (
-            f"Alert: Earlier messages in this thread established a benign topic ('{prev_intent}'), "
-            f"but this message abruptly demanded sensitive action ('{curr_intent}') under urgency pressure. "
-            f"This strongly indicates conversational hijacking or Business Email Compromise (BEC)."
-        )
-    elif intent_changed and curr_sensitive:
-        status = "UNVERIFIED INTENT PIVOT"
-        risk_level = "MEDIUM"
-        simple_explanation = (
-            f"Notice: The conversation topic shifted from '{prev_intent}' to a sensitive request ('{curr_intent}'). "
-            f"Verify the sender's identity through an independent channel before proceeding."
-        )
-    elif intent_changed:
-        status = "LEGITIMATE INTENT CHANGE"
-        risk_level = "LOW"
-        simple_explanation = (
-            f"The conversation naturally changed topics from '{prev_intent}' to '{curr_intent}' "
-            f"without anomalous urgency or sensitive credential/financial demands."
-        )
-    else:
-        status = "NORMAL CONTINUATION"
-        risk_level = "LOW"
-        simple_explanation = f"The email naturally continues the established topic ('{curr_intent}') with high continuity."
+    cues: list[str] = []
+    if domain_changed:
+        cues.append(f"Sender domain shifted from '{prev_domain}' to '{curr_domain}' mid-thread.")
+    if (not prev_has_sensitive) and (curr_has_financial or curr_has_credential):
+        req_type = "financial/payment action" if curr_has_financial else "credential/account verification"
+        if prev_has_collab:
+            cues.append(f"Topic shifted from routine collaboration in the prior turn to {req_type}.")
+        else:
+            cues.append(f"Current message introduces a sensitive {req_type} not present in the prior turn.")
+    if curr_has_urgency:
+        cues.append("Urgency or short-deadline pressure detected in the reply.")
+    if curr_has_secrecy:
+        cues.append("Secrecy/isolation phrasing detected (common in Business Email Compromise).")
+    if similarity < 0.08 and prev.strip() and curr.strip():
+        cues.append(f"Low lexical continuity with prior message ({similarity:.1%} overlap).")
 
     return {
-        "status": status,
-        "risk_level": risk_level,
-        "previous_intent": prev_intent,
-        "current_intent": curr_intent,
-        "previous_action": prev_action or "None",
-        "current_action": curr_action or "None",
-        "is_sensitive_escalation": curr_sensitive and not prev_sensitive,
+        "is_deterministic_rule_check": True,
         "continuity_similarity": round(similarity, 3),
-        "has_urgency_pressure": has_urgency,
-        "simple_explanation": simple_explanation,
+        "sender_domain_changed": domain_changed,
+        "previous_domain": prev_domain,
+        "current_domain": curr_domain,
+        "introduced_financial_request": curr_has_financial and not bool(_FINANCIAL_RE.search(prev)),
+        "introduced_credential_request": curr_has_credential and not bool(_CREDENTIAL_RE.search(prev)),
+        "urgency_in_reply": curr_has_urgency,
+        "secrecy_framing": curr_has_secrecy,
+        "structural_cues": cues,
     }

@@ -1,17 +1,19 @@
-"""MailZen Threat Intelligence Platform — Executive Cybersecurity Console.
+"""MailZen Threat Intelligence Platform — Unified DistilBERT Security Console.
 
-Enterprise UI with refined dark slate navy canvas, eye-catching MailZen brand badge,
-compact scenario buttons, larger typography, and zero extraneous decorations.
+Single unified DistilBERT binary phishing classifier supporting both single-email
+and conversational-context inspection, with persistent SQLite email record logging.
 """
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import Any
 
 import streamlit as st
 
-from ml.engine import MailZenEngine, RIOEngine
+from ml.engine import MailZenEngine
+from ml.storage import EmailRecordStore
 from ml.threads import load_sample_threads
 
 ROOT = Path(__file__).resolve().parent
@@ -62,6 +64,7 @@ SAMPLE_PRESETS: dict[str, dict[str, Any]] = {
             "Finance Operations"
         ),
         "has_thread": True,
+        "previous_sender": "Alex Rivera <a.rivera@company.com>",
         "previous_email": (
             "Hi John, thanks for sending over the quarterly marketing review notes. "
             "I will look through the numbers this afternoon and schedule a planning session for next week."
@@ -583,8 +586,15 @@ button[kind="primary"]:hover {
 
 
 @st.cache_resource
-def get_engine() -> RIOEngine:
-    return RIOEngine()
+def get_engine() -> MailZenEngine:
+    eng = MailZenEngine()
+    eng.load()
+    return eng
+
+
+@st.cache_resource
+def get_record_store() -> EmailRecordStore:
+    return EmailRecordStore()
 
 
 @st.cache_data(show_spinner=False)
@@ -602,6 +612,7 @@ def apply_preset(name: str) -> None:
     st.session_state["in_body"] = preset["body"]
     st.session_state["in_has_thread"] = preset["has_thread"]
     st.session_state["in_prev_text"] = preset["previous_email"]
+    st.session_state["in_prev_sender"] = preset.get("previous_sender", "")
     st.session_state["active_preset"] = name
 
 
@@ -616,6 +627,7 @@ def main() -> None:
 
     try:
         engine = get_engine()
+        record_store = get_record_store()
     except Exception as e:
         st.error(f"Engine initialization error: {e}")
         st.stop()
@@ -637,12 +649,12 @@ def main() -> None:
             <div class="brand-group">
                 <span class="brand-badge">MailZen</span>
                 <span class="brand-name">Threat Intelligence</span>
-                <span class="brand-subtitle-nav">Security Operations Console</span>
+                <span class="brand-subtitle-nav">Unified DistilBERT Security Console</span>
             </div>
             <div style="display: flex; align-items: center; gap: 14px;">
                 <div class="status-badge">
                     <span class="status-dot"></span>
-                    <span>System Operational</span>
+                    <span>One-Model Engine Active</span>
                 </div>
             </div>
         </div>
@@ -656,7 +668,7 @@ def main() -> None:
         <div class="page-header">
             <h1 class="page-title">Threat Analysis</h1>
             <p class="page-description">
-                Inspect incoming emails, detect phishing attempts and identify suspicious changes in email conversations.
+                Unified single-model DistilBERT phishing detection with optional prior conversation context and persistent record logging.
             </p>
         </div>
         """,
@@ -671,23 +683,23 @@ def main() -> None:
                 <div style="display: flex; justify-content: space-between; align-items: flex-start;">
                     <div>
                         <div class="metric-card-label">TRAINING CORPUS</div>
-                        <div class="metric-card-value">50,000</div>
+                        <div class="metric-card-value">49,700</div>
                     </div>
                     <svg width="54" height="26" viewBox="0 0 54 26" fill="none" style="filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.4));">
                         <path d="M 2 20 Q 14 6, 24 16 T 40 8 T 52 4" stroke="#38BDF8" stroke-width="2.5" fill="none" stroke-linecap="round"/>
                     </svg>
                 </div>
-                <div class="metric-card-sub">Verified real-world emails</div>
+                <div class="metric-card-sub">Multi-source HF emails &amp; threads</div>
             </div>
             <div class="metric-card-2">
-                <div class="metric-card-label">PHISHING MODEL</div>
-                <div class="metric-card-value-green">Active</div>
-                <div class="metric-card-sub">L2 regularized pipeline</div>
+                <div class="metric-card-label">UNIFIED MODEL</div>
+                <div class="metric-card-value-green">DistilBERT</div>
+                <div class="metric-card-sub">Single binary classifier</div>
             </div>
             <div class="metric-card-3">
-                <div class="metric-card-label">CONVERSATION ANALYSIS</div>
-                <div class="metric-card-value-cyan">Enabled</div>
-                <div class="metric-card-sub">Multi-turn BEC trajectory</div>
+                <div class="metric-card-label">CONVERSATION CONTEXT</div>
+                <div class="metric-card-value-cyan">Unified</div>
+                <div class="metric-card-sub">Joint sequence-pair input</div>
             </div>
             <div class="metric-card-4">
                 <div style="display: flex; justify-content: space-between; align-items: flex-start;">
@@ -702,7 +714,7 @@ def main() -> None:
                         <line x1="16" y1="17" x2="8" y2="17"></line>
                     </svg>
                 </div>
-                <div class="metric-card-sub">Emails inspected this session</div>
+                <div class="metric-card-sub">Logged to SQLite audit store</div>
             </div>
         </div>
         """,
@@ -761,26 +773,46 @@ def main() -> None:
 
         st.write("")
         has_thread = st.checkbox(
-            "Include prior conversation thread context (evaluate trajectory / hijacking)",
+            "Include prior conversation thread context (unified sequence-pair evaluation)",
             key="in_has_thread",
         )
 
         previous_email_text = ""
+        previous_sender = ""
+        previous_subject = ""
         if has_thread:
             thread_mode = st.radio(
                 "Thread Source",
-                ["Direct Context Input", "Benchmark Thread Corpus"],
+                ["Direct Context Input", "Auto-Lookup Logged Thread", "Benchmark Thread Corpus"],
                 horizontal=True,
                 label_visibility="collapsed",
             )
 
             if thread_mode == "Direct Context Input":
+                previous_sender = st.text_input(
+                    "Preceding Sender (Turn t-1, optional)",
+                    key="in_prev_sender",
+                    placeholder="e.g. Alex Rivera <a.rivera@company.com>",
+                )
                 previous_email_text = st.text_area(
                     "Preceding Message in Thread (Turn t-1)",
                     height=100,
                     key="in_prev_text",
                     placeholder="Paste the earlier message in this email thread...",
                 )
+            elif thread_mode == "Auto-Lookup Logged Thread":
+                prior_rec = record_store.get_latest_by_thread_key(input_subject)
+                if prior_rec:
+                    previous_sender = str(prior_rec.get("sender", ""))
+                    previous_subject = str(prior_rec.get("subject", ""))
+                    previous_email_text = str(prior_rec.get("body", ""))
+                    st.info(
+                        f"Matched logged prior message #{prior_rec['id']} from {previous_sender} "
+                        f"({prior_rec['created_at_utc']}):"
+                    )
+                    st.code(previous_email_text[:400])
+                else:
+                    st.info("No prior logged message matched this subject yet. Submit an initial email first or use Direct Context Input.")
             else:
                 threads = get_cached_threads()
                 if threads:
@@ -796,24 +828,34 @@ def main() -> None:
                         for m in selected_thread.messages[:-1]
                     ]
                     st.code("\n".join(prior_turns) if prior_turns else "No prior turns found")
-                    previous_email_text = (
-                        selected_thread.messages[-2].cleaned_body
-                        if len(selected_thread.messages) >= 2
-                        else ""
-                    )
+                    if len(selected_thread.messages) >= 2:
+                        prev_msg = selected_thread.messages[-2]
+                        previous_email_text = prev_msg.cleaned_body
+                        previous_sender = prev_msg.sender
+                        previous_subject = prev_msg.subject
                 else:
-                    st.info("Benchmark corpus loading or not available. Use Direct Context Input.")
+                    st.info("Benchmark corpus not available. Use Direct Context Input.")
 
         st.write("")
-        analyze_clicked = st.button("🔍  Analyze Email", type="primary", use_container_width=True)
+        analyze_clicked = st.button("Analyze Email", type="primary", use_container_width=True)
 
         if analyze_clicked:
-            with st.spinner("Processing multi-modal features and trajectory..."):
+            with st.spinner("Running unified DistilBERT classification..."):
+                ctx_text = previous_email_text if (has_thread and previous_email_text.strip()) else None
                 res = engine.analyze(
                     subject=input_subject,
                     body=input_body,
                     sender=input_sender,
-                    previous_email_text=previous_email_text if has_thread else None,
+                    previous_email_text=ctx_text,
+                    previous_sender=previous_sender if ctx_text else "",
+                    previous_subject=previous_subject if ctx_text else "",
+                )
+                record_store.log_analysis(
+                    sender=input_sender,
+                    subject=input_subject,
+                    body=input_body,
+                    result=res,
+                    previous_email_text=ctx_text,
                 )
                 st.session_state["last_result"] = res
                 st.session_state["session_analyzed_count"] += 1
@@ -827,14 +869,13 @@ def main() -> None:
             """
             <div class="workspace-header">
                 <span class="workspace-title">Inspection Results</span>
-                <span class="workspace-pill">Security Evaluation</span>
+                <span class="workspace-pill">Unified Model Output</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
         if res is None:
-            # Concentric Radar / Biometric Scanner Empty State (Star Removed)
             st.markdown(
                 """
                 <div class="empty-state-card">
@@ -849,86 +890,87 @@ def main() -> None:
                     </div>
                     <div class="empty-state-headline">Awaiting Email Submission</div>
                     <p class="empty-state-text">
-                        Select one of the demonstration scenarios above or enter email content in the inspection workspace, then click <b>Analyze Email</b> to evaluate phishing risk and more.
+                        Select a scenario above or enter an email (with optional prior thread context), then click <b>Analyze Email</b> to run the unified DistilBERT classifier.
                     </p>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
         else:
-            # 1. Main Security Verdict Banner
-            fused = res["fused_verdict"]
-            risk_level = fused["risk_level"]
-
-            if risk_level == "HIGH":
-                verdict_class = "verdict-banner-threat"
-            elif risk_level == "MEDIUM":
-                verdict_class = "verdict-banner-caution"
-            else:
-                verdict_class = "verdict-banner-safe"
+            # 1. Primary Unified Binary Verdict Banner (only Legitimate or Phishing + confidence)
+            verdict_upper = html.escape(str(res["verdict"]).upper())
+            conf_pct = f"{res['confidence']:.1%}"
+            verdict_class = "verdict-banner-threat" if res["is_phishing"] else "verdict-banner-safe"
+            exp = res["explanation"]
+            safe_summary = html.escape(str(exp["simple_summary"]))
+            mode_badge = "With Prior Thread Context" if res.get("used_conversation_context") else "Current Email Only"
 
             st.markdown(
                 f"""
                 <div class="{verdict_class}">
-                    <div class="verdict-banner-title">{fused['status']} — {fused['confidence']:.1%} Confidence</div>
-                    <p class="verdict-banner-body"><b>Primary Evaluation:</b> {fused['summary']}</p>
+                    <div class="verdict-banner-title">{verdict_upper} — {conf_pct} Confidence ({mode_badge})</div>
+                    <p class="verdict-banner-body"><b>Unified Model Evaluation:</b> {safe_summary}</p>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-            # 2. Conversation Trajectory Analysis (if thread evaluated)
-            t_res = res.get("thread_analysis")
-            if t_res:
-                st.markdown('<div class="preset-bar-title">Conversation Trajectory Analysis</div>', unsafe_allow_html=True)
-
-                shift_status = t_res["status"]
-                is_threat_shift = shift_status == "SUSPICIOUS INTENT SHIFT"
-                is_pivot = shift_status == "UNVERIFIED INTENT PIVOT"
-
-                if is_threat_shift:
-                    marker_class = "timeline-marker-alert"
-                elif is_pivot:
-                    marker_class = "timeline-marker"
-                else:
-                    marker_class = "timeline-marker"
-
+            # 2. Deterministic Contextual & Structural Checks (explicitly NOT a separate AI model)
+            ctx_chk = res.get("context_checks")
+            if ctx_chk:
+                st.markdown(
+                    '<div class="preset-bar-title">Contextual Checks (Deterministic Rules — Not a Separate AI Model)</div>',
+                    unsafe_allow_html=True,
+                )
+                domain_note = (
+                    f"Changed ({html.escape(ctx_chk['previous_domain'])} → {html.escape(ctx_chk['current_domain'])})"
+                    if ctx_chk["sender_domain_changed"]
+                    else "Consistent / Unspecified"
+                )
                 st.markdown(
                     f"""
                     <div class="trajectory-box">
                         <div class="timeline-step">
-                            <span class="timeline-marker">Turn t-1</span>
+                            <span class="timeline-marker">Rule Check</span>
                             <div>
-                                <div class="timeline-content-title">Established Thread Intent</div>
-                                <div class="timeline-content-body">{t_res['previous_intent']}</div>
+                                <div class="timeline-content-title">Sender Domain Continuity</div>
+                                <div class="timeline-content-body">{domain_note}</div>
                             </div>
                         </div>
                         <div class="timeline-step">
-                            <span class="{marker_class}">Turn t</span>
+                            <span class="timeline-marker">Overlap</span>
                             <div>
-                                <div class="timeline-content-title">Incoming Message Intent & Trajectory</div>
-                                <div class="timeline-content-body">
-                                    <b>{t_res['current_intent']}</b> — {shift_status} (Continuity: {t_res['continuity_similarity']:.1%})
-                                </div>
+                                <div class="timeline-content-title">Lexical Thread Continuity</div>
+                                <div class="timeline-content-body">{ctx_chk['continuity_similarity']:.1%} n-gram overlap with preceding turn</div>
                             </div>
-                        </div>
-                        <div style="margin-top: 10px; font-size: 0.88rem; color: #E2E8F0; border-top: 1px solid #24334D; padding-top: 8px;">
-                            {t_res['simple_explanation']}
                         </div>
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
 
-            # 3. Multi-Modal Technical Telemetry Grid
-            st.markdown('<div class="preset-bar-title">Technical Telemetry & Indicators</div>', unsafe_allow_html=True)
+            # 3. Telemetry Grid
+            st.markdown('<div class="preset-bar-title">Model Probabilities &amp; Telemetry</div>', unsafe_allow_html=True)
             f = res["features"]
+            probs = res["probabilities"]
 
             st.markdown(
                 f"""
                 <div class="telemetry-grid">
                     <div class="telemetry-cell">
-                        <div class="telemetry-label">Urgency Pressure</div>
+                        <div class="telemetry-label">P(Phishing)</div>
+                        <div class="telemetry-value">{probs['phishing']:.1%}</div>
+                    </div>
+                    <div class="telemetry-cell">
+                        <div class="telemetry-label">P(Legitimate)</div>
+                        <div class="telemetry-value">{probs['legitimate']:.1%}</div>
+                    </div>
+                    <div class="telemetry-cell">
+                        <div class="telemetry-label">Inference Latency</div>
+                        <div class="telemetry-value">{res.get('latency_ms', 0.0)} ms</div>
+                    </div>
+                    <div class="telemetry-cell">
+                        <div class="telemetry-label">Urgency Score (Rule)</div>
                         <div class="telemetry-value">{int(f.get('urgency_score', 1))} / 10</div>
                     </div>
                     <div class="telemetry-cell">
@@ -936,40 +978,58 @@ def main() -> None:
                         <div class="telemetry-value">{int(f.get('num_links', 0))}</div>
                     </div>
                     <div class="telemetry-cell">
-                        <div class="telemetry-label">SPF Verification</div>
-                        <div class="telemetry-value">{f.get('spf_status', 'Pass')}</div>
-                    </div>
-                    <div class="telemetry-cell">
-                        <div class="telemetry-label">DKIM Signature</div>
-                        <div class="telemetry-value">{f.get('dkim_status', 'Pass')}</div>
-                    </div>
-                    <div class="telemetry-cell">
-                        <div class="telemetry-label">Inference Latency</div>
-                        <div class="telemetry-value">{res.get('latency_ms', 10.0)} ms</div>
-                    </div>
-                    <div class="telemetry-cell">
-                        <div class="telemetry-label">Domain Trust</div>
-                        <div class="telemetry-value">{'Flagged' if f.get('spf_status') == 'Fail' or f.get('dkim_status') == 'Fail' else 'Standard'}</div>
+                        <div class="telemetry-label">SPF Heuristic</div>
+                        <div class="telemetry-value">{html.escape(str(f.get('spf_status', 'Pass')))}</div>
                     </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-            # 4. Detected Threat Indicators & Keyword Signals
-            evidence = res["explanation"].get("evidence_points", [])
-            terms = res["explanation"].get("suspicious_terms", [])
+            # 4. Model Token Attribution & Deterministic Indicators
+            curr_terms = exp.get("model_salient_current_tokens", [])
+            prev_terms = exp.get("model_salient_previous_tokens", [])
+            evidence = exp.get("deterministic_context_indicators", [])
 
-            if evidence or terms:
-                if evidence:
-                    st.markdown('<div class="preset-bar-title">Identified Threat Indicators</div>', unsafe_allow_html=True)
-                    for pt in evidence:
-                        st.markdown(f'<div class="indicator-bullet">• {pt}</div>', unsafe_allow_html=True)
+            if curr_terms:
+                st.markdown('<div class="preset-bar-title">DistilBERT Salient Tokens (Current Email)</div>', unsafe_allow_html=True)
+                chips_html = "".join([f'<span class="chip">{html.escape(str(term))}</span>' for term in curr_terms])
+                st.markdown(chips_html, unsafe_allow_html=True)
 
-                if terms:
-                    st.markdown('<div class="preset-bar-title" style="margin-top: 10px;">Identified High-Risk Terms</div>', unsafe_allow_html=True)
-                    chips_html = "".join([f'<span class="chip">{term}</span>' for term in terms])
-                    st.markdown(chips_html, unsafe_allow_html=True)
+            if prev_terms:
+                st.markdown('<div class="preset-bar-title" style="margin-top: 8px;">DistilBERT Salient Tokens (Prior Context)</div>', unsafe_allow_html=True)
+                p_chips_html = "".join([f'<span class="chip">{html.escape(str(term))}</span>' for term in prev_terms])
+                st.markdown(p_chips_html, unsafe_allow_html=True)
+
+            if evidence:
+                st.markdown('<div class="preset-bar-title" style="margin-top: 10px;">Deterministic Structural Indicators (Non-AI Rules)</div>', unsafe_allow_html=True)
+                for pt in evidence:
+                    st.markdown(f'<div class="indicator-bullet">• {html.escape(str(pt))}</div>', unsafe_allow_html=True)
+
+    # 6. Persisted Audit Log Viewer
+    with st.expander("Persisted Email Inspection Logs (SQLite)", expanded=False):
+        recent_rows = record_store.list_recent(limit=15)
+        if recent_rows:
+            st.dataframe(
+                [
+                    {
+                        "id": r["id"],
+                        "timestamp_utc": r["created_at_utc"],
+                        "thread_key": r["thread_key"],
+                        "sender": r["sender"],
+                        "subject": r["subject"],
+                        "with_context": bool(r["had_previous_context"]),
+                        "verdict": r["verdict"],
+                        "confidence": round(r["confidence"], 4),
+                        "latency_ms": r["latency_ms"],
+                    }
+                    for r in recent_rows
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.caption("No email records logged yet.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,146 @@
+{
+  "provenance": [
+    {
+      "dataset_id": "kudzaiprichard/aura-phishing-email-corpus",
+      "license": "CC-BY-4.0",
+      "provenance": "Zenodo 8339691 mirror (CEAS_08, Nazario_5, Nigerian_5, SpamAssasin)",
+      "role": "Real-world historical phishing/spam and legitimate single emails"
+    },
+    {
+      "dataset_id": "DaveyD347/synthetic-phishing-emails",
+      "license": "Apache-2.0",
+      "provenance": "Template-disjoint synthetic phishing & BEC + 40 hand-written challenge emails",
+      "role": "Modern BEC, credential harvest, and workplace single emails + challenge benchmark"
+    },
+    {
+      "dataset_id": "Tamarillo/agent-phishing-scam-2026",
+      "license": "Apache-2.0",
+      "provenance": "English email subset of multi-modal spear-phishing/scam benchmark",
+      "role": "Modern corporate spear-phishing vs benign IT/transactional notifications"
+    },
+    {
+      "dataset_id": "sidhq/email-thread-summary",
+      "license": "Unspecified on HF card (Enron public corpus derivative)",
+      "provenance": "Enron corporate email threads (3,750 train / 417 test multi-turn threads)",
+      "role": "Real multi-turn corporate conversation pairs (legitimate continuations & topic changes)"
+    },
+    {
+      "dataset_id": "argilla/FinePersonas-Synthetic-Email-Conversations",
+      "license": "Llama 3.1 Community License",
+      "provenance": "Hermes-3-Llama-3.1-70B generated multi-turn persona email threads",
+      "role": "Modern multi-turn conversational context pairs (legitimate continuations)"
+    }
+  ],
+  "raw_single_emails_before_dedup": 42169,
+  "deduplicated_single_emails": 40449,
+  "genuine_thread_pairs_extracted": 11978,
+  "leakage_checks": {
+    "single_train_val_hash_overlap": 0,
+    "single_train_test_hash_overlap": 0,
+    "single_val_test_hash_overlap": 0,
+    "thread_train_val_id_overlap": 0,
+    "thread_train_test_id_overlap": 0,
+    "thread_val_test_id_overlap": 0
+  },
+  "splits": {
+    "train": {
+      "total": 49700,
+      "legitimate": 25605,
+      "phishing": 24095,
+      "single_email_count": 30686,
+      "conversation_context_count": 19014,
+      "by_context_type": {
+        "single_email": 30686,
+        "constructed_hijack_pair": 9507,
+        "real_thread_continuation": 6307,
+        "modern_thread_continuation": 3200
+      },
+      "by_source": {
+        "daveyd347_synthetic": 16769,
+        "daveyd347_synthetic+thread_hijack": 6457,
+        "sidhq_enron_threads": 6307,
+        "aura_ceas_08": 3994,
+        "aura_spamassasin": 3633,
+        "argilla_email_conversations": 3200,
+        "aura_nigerian_5": 3059,
+        "aura_nazario_5": 2394,
+        "tamarillo_en_email": 837,
+        "aura_nigerian_5+thread_hijack": 827,
+        "aura_ceas_08+thread_hijack": 798,
+        "aura_spamassasin+thread_hijack": 565,
+        "aura_nazario_5+thread_hijack": 490,
+        "tamarillo_en_email+thread_hijack": 370
+      }
+    },
+    "validation": {
+      "total": 7054,
+      "legitimate": 3722,
+      "phishing": 3332,
+      "single_email_count": 4528,
+      "conversation_context_count": 2526,
+      "by_context_type": {
+        "single_email": 4528,
+        "constructed_hijack_pair": 1263,
+        "real_thread_continuation": 863,
+        "modern_thread_continuation": 400
+      },
+      "by_source": {
+        "daveyd347_synthetic": 2800,
+        "daveyd347_synthetic+thread_hijack": 931,
+        "sidhq_enron_threads": 863,
+        "aura_ceas_08": 499,
+        "aura_spamassasin": 454,
+        "argilla_email_conversations": 400,
+        "aura_nigerian_5": 383,
+        "aura_nazario_5": 299,
+        "tamarillo_en_email": 93,
+        "aura_ceas_08+thread_hijack": 91,
+        "aura_nigerian_5+thread_hijack": 89,
+        "aura_spamassasin+thread_hijack": 61,
+        "aura_nazario_5+thread_hijack": 50,
+        "tamarillo_en_email+thread_hijack": 41
+      }
+    },
+    "test": {
+      "total": 7651,
+      "legitimate": 4022,
+      "phishing": 3629,
+      "single_email_count": 5235,
+      "conversation_context_count": 2416,
+      "by_context_type": {
+        "single_email": 5235,
+        "constructed_hijack_pair": 1208,
+        "real_thread_continuation": 808,
+        "modern_thread_continuation": 400
+      },
+      "by_source": {
+        "daveyd347_synthetic": 3600,
+        "daveyd347_synthetic+thread_hijack": 1203,
+        "sidhq_enron_threads": 808,
+        "aura_ceas_08": 499,
+        "aura_spamassasin": 454,
+        "argilla_email_conversations": 400,
+        "aura_nigerian_5": 382,
+        "aura_nazario_5": 300,
+        "aura_nigerian_5+thread_hijack": 2,
+        "aura_ceas_08+thread_hijack": 1,
+        "aura_spamassasin+thread_hijack": 1,
+        "aura_nazario_5+thread_hijack": 1
+      }
+    },
+    "challenge_test": {
+      "total": 40,
+      "legitimate": 20,
+      "phishing": 20,
+      "single_email_count": 40,
+      "conversation_context_count": 0,
+      "by_context_type": {
+        "single_email": 40
+      },
+      "by_source": {
+        "daveyd347_challenge": 40
+      }
+    }
+  },
+  "known_data_gap": "No publicly available Hugging Face dataset contains naturally captured, labelled multi-turn thread-hijacked phishing emails. While legitimate multi-turn conversations (sidhq/email-thread-summary, argilla/FinePersonas-Synthetic-Email-Conversations) and real/synthetic single-turn phishing & BEC emails are authentic to their source datasets, positive contextual-shift examples (`constructed_hijack_pair`) were constructed by pairing held-split benign prior turns with held-split BEC/phishing current emails."
+}

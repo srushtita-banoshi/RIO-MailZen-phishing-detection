@@ -1,4 +1,11 @@
-"""Unified inference engine for real-world phishing detection and thread analysis."""
+"""Unified single-model DistilBERT inference engine for MailZen.
+
+Architecture:
+- ONE fine-tuned DistilBERT binary phishing classifier (`Legitimate` vs `Phishing`).
+- Supports both current-email-only inference and joint (current + previous thread)
+  contextual inference inside the same single transformer model.
+- Zero separate intent or intent-shift models.
+"""
 
 from __future__ import annotations
 
@@ -6,38 +13,137 @@ import time
 from pathlib import Path
 from typing import Any
 
-import joblib
-import numpy as np
-from scipy.sparse import hstack
+import torch
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from ml.explain import generate_simple_phishing_explanation
-from ml.extractor import extract_email_features, to_metadata_dataframe
-from ml.intent import classify_intent
-from ml.threads import detect_intent_shift
+from ml.explain import generate_unified_explanation
+from ml.extractor import extract_email_features
+from ml.preprocessing import build_model_inputs, encode_pair_for_distilbert
+from ml.threads import inspect_context_heuristics
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_UNIFIED_MODEL_DIR = ROOT / "models" / "mailzen_distilbert"
+
+_SPECIAL_TOKENS = {"[CLS]", "[SEP]", "[PAD]", "[UNK]"}
+_STOP_WORDS = {
+    "the", "and", "for", "that", "this", "with", "you", "your", "are", "from",
+    "sender", "subject", "body", "date", "unknown", "have", "will", "not", "all",
+    "can", "was", "has", "been", "our", "but", "into", "about", "please",
+}
 
 
-class RIOEngine:
-    """Production-grade unified engine running real-data models with fused thread intelligence."""
+def _merge_wordpiece_scores(tokens: list[str], scores: list[float], top_k: int = 6) -> list[str]:
+    """Merge WordPiece subword tokens and return top-k salient alphabetical words."""
+    merged: list[tuple[str, float]] = []
+    for tok, sc in zip(tokens, scores):
+        if tok in _SPECIAL_TOKENS:
+            continue
+        if tok.startswith("##") and merged:
+            prev_w, prev_s = merged[-1]
+            merged[-1] = (prev_w + tok[2:], max(prev_s, sc))
+        else:
+            merged.append((tok, sc))
 
-    def __init__(self, model_path: Path | str | None = None) -> None:
-        self.model_path = Path(model_path) if model_path else (ROOT / "models/phishing_model.joblib")
-        self._package: dict[str, Any] | None = None
+    best_by_word: dict[str, float] = {}
+    for w, s in merged:
+        w_clean = w.strip(".,:;!?()[]{}\"'`")
+        if len(w_clean) < 3 or not any(ch.isalpha() for ch in w_clean):
+            continue
+        if w_clean.lower() in _STOP_WORDS:
+            continue
+        if w_clean not in best_by_word or s > best_by_word[w_clean]:
+            best_by_word[w_clean] = s
 
-    @property
-    def package(self) -> dict[str, Any]:
-        if self._package is None:
-            self.load()
-        return self._package  # type: ignore
+    ranked = sorted(best_by_word.items(), key=lambda x: x[1], reverse=True)
+    return [w for w, _ in ranked[:top_k]]
+
+
+class MailZenEngine:
+    """Unified single-model DistilBERT engine for phishing and contextual-hijack detection."""
+
+    def __init__(self, model_dir: Path | str | None = None, device: str | None = None) -> None:
+        self.model_dir = Path(model_dir) if model_dir else DEFAULT_UNIFIED_MODEL_DIR
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._tokenizer: Any = None
+        self._model: Any = None
 
     def load(self) -> None:
-        if not self.model_path.exists():
+        if not self.model_dir.exists():
             raise FileNotFoundError(
-                f"Phishing model not found at {self.model_path}. "
-                "Please run: python -m ml.train_phishing"
+                f"Unified DistilBERT model not found at {self.model_dir}. "
+                "Please run: python -m ml.train_unified"
             )
-        self._package = joblib.load(self.model_path)
+        self._tokenizer = AutoTokenizer.from_pretrained(str(self.model_dir), local_files_only=True)
+        target_dtype = torch.float16 if self.device.startswith("cuda") else torch.float32
+        self._model = AutoModelForSequenceClassification.from_pretrained(
+            str(self.model_dir),
+            local_files_only=True,
+            use_kernels=False,
+            dtype=target_dtype,
+        )
+        if hasattr(self._model, "set_use_kernels"):
+            self._model.set_use_kernels(False)
+        self._model.to(device=self.device, dtype=target_dtype)
+        self._model.eval()
+
+    @property
+    def model(self) -> Any:
+        if self._model is None:
+            self.load()
+        return self._model
+
+    @property
+    def tokenizer(self) -> Any:
+        if self._tokenizer is None:
+            self.load()
+        return self._tokenizer
+
+    def _predict_with_optional_saliency(
+        self,
+        input_ids: list[int],
+        attention_mask: list[int],
+        compute_saliency: bool = True,
+    ) -> tuple[int, list[float], list[str], list[str]]:
+        """Run unified DistilBERT forward pass (+ optional gradient saliency per segment)."""
+        ids_t = torch.tensor([input_ids], dtype=torch.long, device=self.device)
+        mask_t = torch.tensor([attention_mask], dtype=torch.long, device=self.device)
+
+        sep_id = self.tokenizer.sep_token_id
+        sep_positions = [i for i, tid in enumerate(input_ids) if tid == sep_id]
+        first_sep = sep_positions[0] if sep_positions else len(input_ids) - 1
+        second_sep = sep_positions[1] if len(sep_positions) > 1 else None
+
+        if not compute_saliency:
+            with torch.no_grad():
+                logits = self.model(input_ids=ids_t, attention_mask=mask_t).logits
+                probs = torch.softmax(logits, dim=-1)[0].detach().cpu().tolist()
+                pred = int(probs[1] >= probs[0])
+            return pred, probs, [], []
+
+        # Single forward+backward pass on input embeddings to attribute predicted class
+        emb_layer = self.model.get_input_embeddings()
+        embeds = emb_layer(ids_t).detach().requires_grad_(True)
+        self.model.zero_grad(set_to_none=True)
+        logits = self.model(inputs_embeds=embeds, attention_mask=mask_t).logits
+        probs_t = torch.softmax(logits, dim=-1)[0]
+        probs = probs_t.detach().cpu().tolist()
+        pred = int(probs[1] >= probs[0])
+
+        logits[0, pred].backward()
+        grad = embeds.grad[0].detach()
+        token_scores = (grad * embeds[0].detach()).sum(dim=-1).abs().cpu().tolist()
+        tokens = self.tokenizer.convert_ids_to_tokens(input_ids)
+
+        curr_tokens = _merge_wordpiece_scores(tokens[1:first_sep], token_scores[1:first_sep], top_k=6)
+        prev_tokens: list[str] = []
+        if second_sep is not None and second_sep > first_sep + 1:
+            prev_tokens = _merge_wordpiece_scores(
+                tokens[first_sep + 1 : second_sep],
+                token_scores[first_sep + 1 : second_sep],
+                top_k=5,
+            )
+
+        return pred, probs, curr_tokens, prev_tokens
 
     def analyze(
         self,
@@ -49,11 +155,14 @@ class RIOEngine:
         spf_override: str | None = None,
         dkim_override: str | None = None,
         previous_email_text: str | None = None,
+        previous_sender: str = "",
+        previous_subject: str = "",
+        compute_saliency: bool = True,
     ) -> dict[str, Any]:
-        """Perform end-to-end phishing detection, intent extraction, thread shift, and plain-English explanation."""
+        """Classify email (with optional prior thread context) using the single unified DistilBERT model."""
         start_t = time.perf_counter()
 
-        # 1. Automated feature extraction
+        # 1. Deterministic structural/telemetry feature inspection (display & heuristic notes only)
         extracted = extract_email_features(
             subject=subject,
             body=body,
@@ -63,125 +172,48 @@ class RIOEngine:
             spf_override=spf_override,
             dkim_override=dkim_override,
         )
-        meta_df = to_metadata_dataframe(extracted)
 
-        # 2. Phishing classification with real model
-        pkg = self.package
-        model = pkg["model"]
-        vec = pkg["vectorizer"]
-        prep = pkg["preprocessor"]
+        # 2. Unified preprocessing + single DistilBERT sequence/pair inference
+        curr_text, prev_text = build_model_inputs(
+            subject=subject,
+            body=body,
+            sender=sender,
+            previous_email_text=previous_email_text,
+            previous_sender=previous_sender,
+            previous_subject=previous_subject,
+        )
+        used_context = prev_text is not None
+        encoded = encode_pair_for_distilbert(self.tokenizer, curr_text, prev_text)
 
-        text_feat = vec.transform([extracted["combined_text"]])
-        meta_feat = prep.transform(meta_df)
-        X = hstack([text_feat, meta_feat]).tocsr()
+        pred, probs, curr_salient, prev_salient = self._predict_with_optional_saliency(
+            encoded["input_ids"],
+            encoded["attention_mask"],
+            compute_saliency=compute_saliency,
+        )
 
-        pred = int(model.predict(X)[0])
-        probs = model.predict_proba(X)[0]
-        confidence = float(np.max(probs))
         label = "Phishing" if pred == 1 else "Legitimate"
+        confidence = float(probs[pred])
 
-        # Find top active text words contributing to prediction
-        vocab = vec.get_feature_names_out()
-        top_words: list[str] = []
-        if hasattr(model, "coef_"):
-            weights = model.coef_[0]
-            active_indices = text_feat.indices
-            word_weights = [(vocab[i], weights[i]) for i in active_indices if weights[i] > 0]
-            word_weights = sorted(word_weights, key=lambda x: x[1], reverse=True)[:5]
-            top_words = [w[0] for w in word_weights]
-
-        # 3. Intent extraction on current email
-        curr_intent, curr_conf, curr_action, is_sensitive = classify_intent(extracted["combined_text"])
-
-        # 4. Thread intent-shift detection (if conversation context provided)
-        thread_analysis: dict[str, Any] | None = None
-        if previous_email_text and previous_email_text.strip():
-            thread_analysis = detect_intent_shift(
-                previous_text=previous_email_text.strip(),
-                current_text=extracted["combined_text"],
-                urgency_score=extracted["urgency_score"],
+        # 3. Deterministic structural context comparison (NOT an AI model)
+        context_checks: dict[str, Any] | None = None
+        if used_context and previous_email_text:
+            context_checks = inspect_context_heuristics(
+                previous_text=previous_email_text,
+                current_text=f"{subject}\n{body}",
+                previous_sender=previous_sender,
+                current_sender=sender,
             )
 
-        # 5. Base single-email explanation
-        explanation = generate_simple_phishing_explanation(
+        # 4. Plain-English explanation separating AI decision from deterministic cues
+        explanation = generate_unified_explanation(
             prediction_label=label,
             confidence=confidence,
+            used_context=used_context,
             features=extracted,
-            top_words=top_words,
+            current_tokens=curr_salient,
+            previous_tokens=prev_salient,
+            context_checks=context_checks,
         )
-
-        # 6. Fused Multi-Layer Verdict (Static Classifier + Conversational Thread Intelligence + Threat Rules)
-        sender_lower = (sender or "").lower()
-        combined_lower = extracted["combined_text"].lower()
-        domain_lower = extracted["sender_domain"].lower()
-        free_webmails = ["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "aol.com"]
-        is_exec_impersonation = (
-            domain_lower in free_webmails
-            and any(c in sender_lower or c in combined_lower for c in ["ceo", "executive", "cfo", "president", "director", "board call", "board meeting"])
-            and any(w in combined_lower for w in ["strictly between us", "keep this between us", "vendor disbursement", "wire instructions", "wire transfer", "confidential disbursement"])
-        )
-
-        is_brand_spoof = (
-            extracted.get("spf_status") == "Fail"
-            and (
-                any(b in domain_lower for b in ["docusign", "office365", "microsoft", "paypal", "apple", "amazon", "netflix"])
-                or any(u in domain_lower for u in ["-viewers", "-portal", "auth-", "-verify", "login-", "-security"])
-            )
-        )
-
-        if pred == 1:
-            fused_status = "PHISHING ATTACK DETECTED"
-            fused_risk = "HIGH"
-            fused_summary = explanation["simple_summary"]
-            fused_is_threat = True
-            fused_confidence = confidence
-        elif is_exec_impersonation:
-            fused_status = "THREAT DETECTED: EXECUTIVE IMPERSONATION (BEC)"
-            fused_risk = "HIGH"
-            fused_summary = (
-                "THREAT DETECTED: Executive impersonation attack detected. The sender claims to be executive "
-                f"leadership ('{sender}') but is communicating via an unauthorized public webmail address ({domain_lower}) "
-                "requesting confidential vendor disbursement. Do NOT process funds or wire instructions without secondary verbal confirmation."
-            )
-            fused_is_threat = True
-            fused_confidence = 0.94
-            explanation["evidence_points"].insert(0, f"Executive impersonation: free webmail ({domain_lower}) claiming leadership authority")
-            explanation["evidence_points"].append("Secrecy & isolation framing detected ('strictly between us')")
-        elif is_brand_spoof:
-            fused_status = "PHISHING ATTACK DETECTED: LOOKALIKE BRAND SPOOFING"
-            fused_risk = "HIGH"
-            fused_summary = (
-                f"THREAT DETECTED: Sender authentication failed on an unverified lookalike domain ({domain_lower}) "
-                "impersonating a trusted service with credential/signing triggers. Do NOT interact with links or attachments."
-            )
-            fused_is_threat = True
-            fused_confidence = 0.96
-            explanation["evidence_points"].insert(0, f"Deceptive lookalike domain detected ({domain_lower})")
-        elif thread_analysis and thread_analysis["status"] == "SUSPICIOUS INTENT SHIFT":
-            fused_status = "THREAT DETECTED: CONVERSATION HIJACKING (BEC)"
-            fused_risk = "HIGH"
-            fused_summary = (
-                f"THREAT DETECTED: Although this email's sender domain and technical headers appear valid with no malicious links, "
-                f"the conversation was abruptly hijacked from routine discussion ('{thread_analysis['previous_intent']}') "
-                f"to an urgent sensitive demand ('{curr_intent}'). Do NOT transfer funds or disclose credentials without independent verbal confirmation."
-            )
-            fused_is_threat = True
-            fused_confidence = 0.95
-        elif thread_analysis and thread_analysis["status"] == "UNVERIFIED INTENT PIVOT":
-            fused_status = "CAUTION: SENSITIVE REQUEST PIVOT"
-            fused_risk = "MEDIUM"
-            fused_summary = (
-                f"CAUTION: The conversation naturally shifted to a sensitive action ('{curr_intent}'). "
-                f"Verify the sender's identity through an independent secondary channel before proceeding."
-            )
-            fused_is_threat = True
-            fused_confidence = 0.85
-        else:
-            fused_status = "LEGITIMATE EMAIL"
-            fused_risk = "LOW"
-            fused_summary = explanation["simple_summary"]
-            fused_is_threat = False
-            fused_confidence = confidence
 
         elapsed_ms = (time.perf_counter() - start_t) * 1000.0
 
@@ -189,30 +221,18 @@ class RIOEngine:
             "verdict": label,
             "is_phishing": pred == 1,
             "confidence": confidence,
-            "fused_verdict": {
-                "status": fused_status,
-                "risk_level": fused_risk,
-                "summary": fused_summary,
-                "is_threat": fused_is_threat,
-                "confidence": fused_confidence,
-            },
+            "used_conversation_context": used_context,
             "probabilities": {
                 "legitimate": float(probs[0]),
                 "phishing": float(probs[1]),
             },
-            "intent": {
-                "intent": curr_intent,
-                "confidence": curr_conf,
-                "requested_action": curr_action,
-                "is_sensitive": is_sensitive,
-            },
-            "thread_analysis": thread_analysis,
+            "context_checks": context_checks,
+            "context_indicators": (context_checks or {}).get("structural_cues", []),
             "explanation": explanation,
             "features": extracted,
             "latency_ms": round(elapsed_ms, 2),
         }
 
 
-# Alias for platform rebrand
-MailZenEngine = RIOEngine
-
+# Backward-compatible alias
+RIOEngine = MailZenEngine

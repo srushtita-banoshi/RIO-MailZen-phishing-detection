@@ -4,7 +4,7 @@ import pandas as pd
 
 from ml.threads import (
     clean_body_text,
-    detect_intent_shift,
+    inspect_context_heuristics,
     load_sample_threads,
 )
 
@@ -32,21 +32,33 @@ def test_load_sample_threads(tmp_path: Path) -> None:
     assert threads["101"].turn_count == 2
 
 
-def test_detect_intent_shift_suspicious() -> None:
+def test_inspect_context_heuristics_suspicious() -> None:
     prev = "Can we schedule a planning meeting next week to go over the roadmap?"
-    curr = "Also, urgently submit your employee credentials before the review can continue."
-    res = detect_intent_shift(prev, curr, urgency_score=7.0)
+    curr = "Also, urgently transfer funds via wire transfer before 3pm today."
+    res = inspect_context_heuristics(
+        previous_text=prev,
+        current_text=curr,
+        previous_sender="alex@company.com",
+        current_sender="finance@external-pay.com",
+    )
 
-    assert res["status"] == "SUSPICIOUS INTENT SHIFT"
-    assert res["risk_level"] == "HIGH"
-    assert res["is_sensitive_escalation"] is True
-    assert "Alert" in res["simple_explanation"]
+    assert res["is_deterministic_rule_check"] is True
+    assert res["sender_domain_changed"] is True
+    assert res["introduced_financial_request"] is True
+    assert res["urgency_in_reply"] is True
+    assert len(res["structural_cues"]) >= 2
 
 
-def test_detect_intent_shift_safe_continuation() -> None:
+def test_inspect_context_heuristics_safe_continuation() -> None:
     prev = "Can we schedule a planning meeting next week?"
     curr = "Please find a time that works for everyone for the planning session."
-    res = detect_intent_shift(prev, curr, urgency_score=1.0)
+    res = inspect_context_heuristics(
+        previous_text=prev,
+        current_text=curr,
+        previous_sender="alex@company.com",
+        current_sender="sarah@company.com",
+    )
 
-    assert res["status"] == "NORMAL CONTINUATION"
-    assert res["risk_level"] == "LOW"
+    assert res["sender_domain_changed"] is False
+    assert res["introduced_financial_request"] is False
+    assert res["introduced_credential_request"] is False
